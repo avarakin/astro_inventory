@@ -248,6 +248,9 @@ pub enum StatusFilter {
     ImageAvailable,
     /// `master/` holds no finished image.
     ImageNotAvailable,
+    /// `master/` holds a finished image that has never been registered to
+    /// AstroBin (no `submitted.json` entry for the object).
+    ImageNotSubmitted,
 }
 
 impl StatusFilter {
@@ -259,6 +262,7 @@ impl StatusFilter {
             Some("no_project") => Self::NoProject,
             Some("image_available") => Self::ImageAvailable,
             Some("image_missing") => Self::ImageNotAvailable,
+            Some("not_submitted") => Self::ImageNotSubmitted,
             _ => Self::Any,
         }
     }
@@ -271,16 +275,18 @@ impl StatusFilter {
             Self::NoProject => Some("no_project"),
             Self::ImageAvailable => Some("image_available"),
             Self::ImageNotAvailable => Some("image_missing"),
+            Self::ImageNotSubmitted => Some("not_submitted"),
         }
     }
 
-    fn matches(self, rec: &ObjectRecord) -> bool {
+    fn matches(self, rec: &ObjectRecord, submitted: bool) -> bool {
         match self {
             Self::Any => true,
             Self::MissingMaster => rec.has_project && !rec.has_final,
             Self::NoProject => !rec.has_project,
             Self::ImageAvailable => rec.has_final,
             Self::ImageNotAvailable => !rec.has_final,
+            Self::ImageNotSubmitted => rec.has_final && !submitted,
         }
     }
 }
@@ -312,11 +318,14 @@ pub fn filter_query_suffix(
 /// `min_hours` keeps directories whose total exposure is **strictly** above
 /// the threshold. `telescope` keeps a single telescope directory.
 /// `status` keeps rows by project/master state.
+/// `submitted` is whether the object is registered to AstroBin
+/// (present in `submitted.json`).
 pub fn record_matches_filters(
     rec: &ObjectRecord,
     min_hours: Option<u32>,
     telescope: Option<&str>,
     status: StatusFilter,
+    submitted: bool,
 ) -> bool {
     if let Some(hours) = min_hours {
         if crate::traverse::total_seconds(rec) <= hours as f64 * 3600.0 {
@@ -328,7 +337,7 @@ pub fn record_matches_filters(
             return false;
         }
     }
-    status.matches(rec)
+    status.matches(rec, submitted)
 }
 
 /// The filter form shown above the inventory table. A GET form keeps the
@@ -389,6 +398,10 @@ pub fn render_filter_bar(
         (StatusFilter::NoProject, "Project not present"),
         (StatusFilter::ImageAvailable, "Image available"),
         (StatusFilter::ImageNotAvailable, "Image not available"),
+        (
+            StatusFilter::ImageNotSubmitted,
+            "Image available, not on AstroBin",
+        ),
     ];
     let status_opts: Vec<String> = status_options
         .iter()
@@ -409,12 +422,11 @@ pub fn render_filter_bar(
          <input type=\"hidden\" name=\"dir\" value=\"{direction}\">\
          <input type=\"hidden\" name=\"page_size\" value=\"{page_size}\">\
          <label for=\"min_hours\">Total exposure:</label>\
-         <select name=\"min_hours\" id=\"min_hours\" title=\"Only directories with more total exposure than this\">{hour_opts}</select>\
+         <select name=\"min_hours\" id=\"min_hours\" onchange=\"this.form.submit()\" title=\"Only directories with more total exposure than this\">{hour_opts}</select>\
          <label for=\"telescope_filter\">Telescope:</label>\
-         <select name=\"telescope\" id=\"telescope_filter\" title=\"Only directories belonging to this telescope\">{telescope_opts}</select>\
+         <select name=\"telescope\" id=\"telescope_filter\" onchange=\"this.form.submit()\" title=\"Only directories belonging to this telescope\">{telescope_opts}</select>\
          <label for=\"status\">Status:</label>\
-         <select name=\"status\" id=\"status\" title=\"Filter by project and master-image presence\">{status_opts}</select>\
-         <button type=\"submit\" title=\"Apply the selected filters\">Apply filters</button>\
+         <select name=\"status\" id=\"status\" onchange=\"this.form.submit()\" title=\"Filter by project and master-image presence\">{status_opts}</select>\
          <a class=\"clear\" href=\"{clear_url}\" title=\"Remove all filters\">Clear</a>\
          <span class=\"filters-summary\">Showing {shown} of {total} directories</span>\
          </form>",
@@ -2138,7 +2150,7 @@ mod tests {
         let over_10h_with_master = record_with_exposure(10.0 * 3600.0 + 1.0, true, true);
 
         let keep = |rec: &ObjectRecord, hours: Option<u32>, status: StatusFilter| {
-            record_matches_filters(rec, hours, None, status)
+            record_matches_filters(rec, hours, None, status, false)
         };
         let any = StatusFilter::Any;
 
@@ -2174,28 +2186,47 @@ mod tests {
         orphan.telescope = "8RC".to_string();
 
         let any = StatusFilter::Any;
-        assert!(record_matches_filters(&rc, None, Some("10RC"), any));
-        assert!(!record_matches_filters(&esprit, None, Some("10RC"), any));
-        assert!(record_matches_filters(&esprit, None, Some("Esprit100"), any));
+        assert!(record_matches_filters(&rc, None, Some("10RC"), any, false));
+        assert!(!record_matches_filters(&esprit, None, Some("10RC"), any, false));
+        assert!(record_matches_filters(&esprit, None, Some("Esprit100"), any, false));
 
         let no_project = StatusFilter::NoProject;
-        assert!(record_matches_filters(&esprit, None, None, no_project));
-        assert!(record_matches_filters(&orphan, None, None, no_project));
-        assert!(!record_matches_filters(&rc, None, None, no_project));
+        assert!(record_matches_filters(&esprit, None, None, no_project, false));
+        assert!(record_matches_filters(&orphan, None, None, no_project, false));
+        assert!(!record_matches_filters(&rc, None, None, no_project, false));
 
         // Filters still combine with AND.
         assert!(!record_matches_filters(
             &esprit,
             Some(1),
             Some("10RC"),
-            no_project
+            no_project,
+            false
         ));
         assert!(record_matches_filters(
             &esprit,
             Some(0),
             Some("Esprit100"),
-            no_project
+            no_project,
+            false
         ));
+    }
+
+    /// "Image available, not on AstroBin" keeps objects whose finished image
+    /// has no submitted-registry entry, and only those.
+    #[test]
+    fn not_on_astrobin_requires_a_master_and_absence_from_the_registry() {
+        let mut rc = record_with_exposure(3600.0, true, true);
+        rc.telescope = "10RC".to_string();
+        let not_submitted = StatusFilter::ImageNotSubmitted;
+        assert!(record_matches_filters(&rc, None, None, not_submitted, false));
+        assert!(!record_matches_filters(&rc, None, None, not_submitted, true));
+        // No finished image: excluded regardless of registry state.
+        let mut empty = record_with_exposure(3600.0, true, false);
+        empty.telescope = "10RC".to_string();
+        assert!(!record_matches_filters(&empty, None, None, not_submitted, false));
+        assert_eq!(StatusFilter::parse(Some("not_submitted")), not_submitted);
+        assert_eq!(not_submitted.query_value(), Some("not_submitted"));
     }
 
     /// The filter form must show the active selection, preserve sort/page

@@ -405,8 +405,18 @@ async fn index(
     // A telescope that no longer exists must not filter invisibly.
     let telescope = telescope.filter(|t| telescopes.iter().any(|known| known == t));
     let total_all = records.len();
+    // Registry membership feeds the "not on AstroBin" status filter; the
+    // lock is released before rows are rendered.
+    let submitted_keys: std::collections::HashSet<String> = state
+        .submitted
+        .lock()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     records.retain(|rec| {
-        record_matches_filters(rec, min_hours, telescope.as_deref(), status)
+        let submitted = submitted_keys.contains(&format!("{}/{}", rec.telescope, rec.object));
+        record_matches_filters(rec, min_hours, telescope.as_deref(), status, submitted)
     });
 
     // Sort
